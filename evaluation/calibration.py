@@ -11,6 +11,177 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
 
+def isotonic_regression_single(y: np.ndarray, weights: Optional[np.ndarray] = None) -> np.ndarray:
+    """
+    单样本保序回归 - 使用Pool Adjacent Violators Algorithm (PAVA)
+    
+    用于修正分位数预测的单调性违反。
+    
+    Parameters:
+    -----------
+    y : 输入序列
+    weights : 权重，可选
+    
+    Returns:
+    --------
+    y_iso : 保序回归后的序列
+    """
+    y = np.asarray(y, dtype=float).flatten()
+    n = len(y)
+    
+    if n == 0:
+        return y
+    
+    if weights is None:
+        weights = np.ones(n, dtype=float)
+    weights = np.asarray(weights, dtype=float).flatten()
+    
+    blocks = []
+    for i in range(n):
+        blocks.append({'mean': y[i], 'weight': weights[i], 'start': i, 'end': i})
+    
+    i = 0
+    while i < len(blocks) - 1:
+        if blocks[i]['mean'] > blocks[i + 1]['mean']:
+            block1 = blocks[i]
+            block2 = blocks[i + 1]
+            
+            total_weight = block1['weight'] + block2['weight']
+            weighted_mean = (block1['mean'] * block1['weight'] + 
+                            block2['mean'] * block2['weight']) / total_weight
+            
+            merged_block = {
+                'mean': weighted_mean,
+                'weight': total_weight,
+                'start': block1['start'],
+                'end': block2['end']
+            }
+            
+            blocks = blocks[:i] + [merged_block] + blocks[i + 2:]
+            
+            if i > 0:
+                i -= 1
+        else:
+            i += 1
+    
+    y_iso = np.zeros(n)
+    for block in blocks:
+        y_iso[block['start']:block['end'] + 1] = block['mean']
+    
+    return y_iso
+
+
+def validate_and_correct_quantiles(quantile_preds: np.ndarray, 
+                                     quantiles: np.ndarray,
+                                     method: str = 'isotonic',
+                                     raise_on_violation: bool = False) -> Tuple[np.ndarray, Dict]:
+    """
+    验证并修正分位数预测的单调性
+    
+    Parameters:
+    -----------
+    quantile_preds : 分位数预测值数组，按分位数顺序排列
+    quantiles : 对应的分位数水平
+    method : 修正方法 ('isotonic', 'clip', 'none')
+    raise_on_violation : 检测到违反时是否抛出异常
+    
+    Returns:
+    --------
+    corrected_preds : 修正后的预测值
+    validation_report : 验证报告
+    """
+    quantile_preds = np.asarray(quantile_preds).flatten()
+    quantiles = np.asarray(quantiles).flatten()
+    
+    if len(quantile_preds) != len(quantiles):
+        raise ValueError("分位数预测值和分位数水平的长度必须相同")
+    
+    sort_idx = np.argsort(quantiles)
+    q_sorted = quantiles[sort_idx]
+    preds_sorted = quantile_preds[sort_idx]
+    
+    violations = np.where(np.diff(preds_sorted) < 0)[0]
+    n_violations = len(violations)
+    
+    report = {
+        'original_preds': quantile_preds.tolist(),
+        'sorted_quantiles': q_sorted.tolist(),
+        'sorted_preds': preds_sorted.tolist(),
+        'violation_indices': violations.tolist(),
+        'n_violations': n_violations,
+        'is_monotonic': n_violations == 0,
+        'correction_method': method,
+        'was_corrected': False
+    }
+    
+    if n_violations == 0:
+        return preds_sorted, report
+    
+    if raise_on_violation:
+        raise ValueError(f"检测到 {n_violations} 个单调性违反点: {violations}")
+    
+    report['was_corrected'] = True
+    
+    if method == 'isotonic':
+        weights = np.ones(len(preds_sorted))
+        for i in range(len(preds_sorted)):
+            if i > 0 and i < len(preds_sorted) - 1:
+                weights[i] = 1.0 + 0.5 * (q_sorted[i] - q_sorted[i-1]) + 0.5 * (q_sorted[i+1] - q_sorted[i])
+            elif i == 0:
+                weights[i] = 1.0 + (q_sorted[i+1] - q_sorted[i])
+            else:
+                weights[i] = 1.0 + (q_sorted[i] - q_sorted[i-1])
+        
+        corrected = isotonic_regression_single(preds_sorted, weights)
+        
+        min_step = 1e-8 * np.maximum(np.abs(preds_sorted).mean(), 1.0)
+        for i in range(1, len(corrected)):
+            if corrected[i] <= corrected[i-1]:
+                corrected[i] = corrected[i-1] + min_step
+        
+        report['correction_applied'] = 'isotonic_regression'
+        
+    elif method == 'clip':
+        corrected = preds_sorted.copy()
+        for i in range(1, len(corrected)):
+            if corrected[i] < corrected[i-1]:
+                corrected[i] = corrected[i-1] + 1e-10
+        report['correction_applied'] = 'clipping'
+        
+    else:
+        corrected = preds_sorted
+        report['correction_applied'] = 'none'
+    
+    report['corrected_preds'] = corrected.tolist()
+    
+    return corrected, report
+
+
+def sort_quantile_dict(quantile_predictions: Dict[float, np.ndarray],
+                        quantiles: List[float]) -> Tuple[List[float], Dict[float, np.ndarray]]:
+    """
+    对分位数预测字典进行排序
+    
+    Parameters:
+    -----------
+    quantile_predictions : 分位数预测字典 {分位数: 预测值数组}
+    quantiles : 分位数列表
+    
+    Returns:
+    --------
+    sorted_quantiles : 排序后的分位数列表
+    sorted_predictions : 排序后的预测字典
+    """
+    sorted_quantiles = sorted(quantiles)
+    
+    sorted_predictions = {}
+    for q in sorted_quantiles:
+        if q in quantile_predictions:
+            sorted_predictions[q] = quantile_predictions[q]
+    
+    return sorted_quantiles, sorted_predictions
+
+
 class CRPSEvaluator:
     """
     CRPS评分计算器
@@ -22,12 +193,20 @@ class CRPSEvaluator:
     3. 基于概率密度函数的CRPS计算
     """
     
+    VALIDATION_METHODS = ['isotonic', 'clip', 'none']
+    
     @staticmethod
     def crps_from_quantiles(y_true: np.ndarray,
                               quantile_predictions: Dict[float, np.ndarray],
-                              quantiles: List[float]) -> float:
+                              quantiles: List[float],
+                              validation_method: str = 'isotonic',
+                              raise_on_violation: bool = False,
+                              return_details: bool = False) -> Any:
         """
         从分位数预测计算CRPS
+        
+        计算前强制对分位数预测排序，并检查单调递增性。
+        发现单调性违反时，使用保序回归自动修正。
         
         CRPS = E[|X - y|] - 0.5 * E[|X - X'|]
         
@@ -38,15 +217,31 @@ class CRPSEvaluator:
         y_true : 真实值 array of shape (n_samples,)
         quantile_predictions : 分位数预测字典 {分位数: 预测值数组}
         quantiles : 分位数列表
+        validation_method : 单调性验证和修正方法
+            - 'isotonic': 使用保序回归修正 (推荐)
+            - 'clip': 简单裁剪修正
+            - 'none': 不修正，仅记录
+        raise_on_violation : 检测到单调性违反时是否抛出异常
+        return_details : 是否返回详细信息
         
         Returns:
         --------
         crps_score : 平均CRPS值
+        details : 如果 return_details=True，返回包含详细信息的字典
         """
         y_true = np.asarray(y_true).flatten()
         n_samples = len(y_true)
         
+        if validation_method not in CRPSEvaluator.VALIDATION_METHODS:
+            raise ValueError(f"无效的验证方法: {validation_method}. "
+                           f"有效值: {CRPSEvaluator.VALIDATION_METHODS}")
+        
         sorted_quantiles = sorted(quantiles)
+        q_array = np.array(sorted_quantiles)
+        
+        validation_reports = []
+        total_violations = 0
+        corrected_samples = 0
         
         crps_scores = np.zeros(n_samples)
         
@@ -54,27 +249,52 @@ class CRPSEvaluator:
             y = y_true[i]
             q_preds = np.array([quantile_predictions[q][i] for q in sorted_quantiles])
             
-            sort_idx = np.argsort(q_preds)
-            q_preds_sorted = q_preds[sort_idx]
-            q_sorted = np.array(sorted_quantiles)[sort_idx]
+            q_preds_corrected, report = validate_and_correct_quantiles(
+                q_preds, q_array,
+                method=validation_method,
+                raise_on_violation=raise_on_violation
+            )
+            
+            validation_reports.append(report)
+            if report['was_corrected']:
+                corrected_samples += 1
+            total_violations += report['n_violations']
             
             crps = 0.0
             
-            for j in range(len(q_preds_sorted) - 1):
-                q1, q2 = q_preds_sorted[j], q_preds_sorted[j + 1]
-                p1, p2 = q_sorted[j], q_sorted[j + 1]
+            for j in range(len(q_preds_corrected) - 1):
+                q1, q2 = q_preds_corrected[j], q_preds_corrected[j + 1]
+                p1, p2 = q_array[j], q_array[j + 1]
+                
+                if q2 <= q1:
+                    continue
                 
                 if y <= q1:
-                    crps += (p2 - p1) * (y - q1) ** 2 / (q2 - q1) if q2 > q1 else 0
+                    crps += (p2 - p1) * (y - q1) ** 2 / (q2 - q1)
                 elif y >= q2:
-                    crps += (p2 - p1) * (y - q2) ** 2 / (q2 - q1) if q2 > q1 else 0
+                    crps += (p2 - p1) * (y - q2) ** 2 / (q2 - q1)
                 else:
                     t = (y - q1) / (q2 - q1)
-                    crps += (p2 - p1) * (t * (y - q2) ** 2 + (1 - t) * (y - q1) ** 2) / (q2 - q1) if q2 > q1 else 0
+                    crps += (p2 - p1) * (t * (y - q2) ** 2 + (1 - t) * (y - q1) ** 2) / (q2 - q1)
             
             crps_scores[i] = crps / 2
         
-        return np.mean(crps_scores)
+        mean_crps = float(np.mean(crps_scores))
+        
+        details = {
+            'mean_crps': mean_crps,
+            'total_samples': n_samples,
+            'total_violations': total_violations,
+            'corrected_samples': corrected_samples,
+            'violation_rate': corrected_samples / n_samples if n_samples > 0 else 0.0,
+            'validation_method': validation_method,
+            'validation_reports': validation_reports
+        }
+        
+        if return_details:
+            return mean_crps, details
+        
+        return mean_crps
     
     @staticmethod
     def crps_from_ensemble(y_true: np.ndarray,
@@ -549,17 +769,21 @@ class EnsemblePredictor:
 
 def calculate_pit(y_true: np.ndarray,
                    cdf_function: Callable,
-                   n_bins: int = 10) -> Dict:
+                   n_bins: int = 10,
+                   eps: float = 1e-6) -> Dict:
     """
     计算概率积分变换 (Probability Integral Transform)
     
     PIT = F(y_true) 应该服从均匀分布如果预测是校准的
+    
+    加入边界拉伸确保PIT值严格在(0,1)内。
     
     Parameters:
     -----------
     y_true : 真实值
     cdf_function : CDF函数
     n_bins : PIT直方图的bin数量
+    eps : 边界值，确保PIT严格在(eps, 1-eps)内
     
     Returns:
     --------
@@ -569,7 +793,32 @@ def calculate_pit(y_true: np.ndarray,
     
     pit_values = cdf_function(y_true)
     
-    pit_values = np.clip(pit_values, 0.001, 0.999)
+    pit_values = np.asarray(pit_values).flatten()
+    
+    def boundary_stretch(pit: float) -> float:
+        """
+        边界拉伸：确保PIT严格在(eps, 1-eps)内
+        
+        对于太接近边界的值，使用对数拉伸将其拉回内部。
+        """
+        if pit <= eps:
+            return eps + (eps / 10) * np.log(1 + (eps - pit) / eps)
+        elif pit >= 1 - eps:
+            return 1 - eps - (eps / 10) * np.log(1 + (pit - (1 - eps)) / eps)
+        return pit
+    
+    pit_values = np.vectorize(boundary_stretch)(pit_values)
+    
+    pit_values = np.clip(pit_values, eps, 1 - eps)
+    
+    pit_min = np.min(pit_values)
+    pit_max = np.max(pit_values)
+    boundary_issues = {
+        'at_lower_bound': int(np.sum(pit_values <= eps)),
+        'at_upper_bound': int(np.sum(pit_values >= 1 - eps)),
+        'original_min': float(pit_min),
+        'original_max': float(pit_max)
+    }
     
     counts, bin_edges = np.histogram(pit_values, bins=n_bins, range=(0, 1))
     expected = len(pit_values) / n_bins
@@ -577,7 +826,10 @@ def calculate_pit(y_true: np.ndarray,
     chi_square = np.sum((counts - expected) ** 2 / expected)
     p_value = 1 - stats.chi2.cdf(chi_square, n_bins - 1)
     
-    uniformity_stat, uniformity_p = stats.kstest(pit_values, 'uniform')
+    try:
+        uniformity_stat, uniformity_p = stats.kstest(pit_values, 'uniform')
+    except:
+        uniformity_stat, uniformity_p = np.nan, np.nan
     
     return {
         'pit_values': pit_values,
@@ -590,6 +842,10 @@ def calculate_pit(y_true: np.ndarray,
         'ks_pvalue': uniformity_p,
         'mean_pit': float(np.mean(pit_values)),
         'std_pit': float(np.std(pit_values)),
+        'min_pit': float(pit_min),
+        'max_pit': float(pit_max),
+        'boundary_issues': boundary_issues,
+        'epsilon': eps
     }
 
 
