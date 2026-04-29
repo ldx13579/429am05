@@ -19,14 +19,26 @@ class GBRQuantileRegressor:
         self.models: Dict[float, GradientBoostingRegressor] = {}
         self.feature_names = None
         self.is_trained = False
+        self.best_iterations_: Dict[float, int] = {}
         
     def fit(self, X_train: pd.DataFrame, y_train: pd.Series,
-            X_val: pd.DataFrame = None, y_val: pd.Series = None) -> 'GBRQuantileRegressor':
-        """训练每个分位数的模型"""
+            X_val: pd.DataFrame = None, y_val: pd.Series = None,
+            early_stopping_rounds: int = 20,
+            verbose: int = 0) -> 'GBRQuantileRegressor':
+        """
+        训练每个分位数的模型，支持早停
+        
+        当提供验证集时，使用验证集监控损失并早停
+        """
         self.feature_names = X_train.columns.tolist()
         
         print(f"\n开始训练GBR分位数回归模型...")
         print(f"分位数列表: {self.quantiles}")
+        
+        use_early_stopping = X_val is not None and y_val is not None
+        
+        if use_early_stopping:
+            print(f"使用早停机制: early_stopping_rounds={early_stopping_rounds}")
         
         for q in self.quantiles:
             print(f"\n训练分位数: {q}")
@@ -36,7 +48,44 @@ class GBRQuantileRegressor:
             params['alpha'] = q
             
             model = GradientBoostingRegressor(**params)
-            model.fit(X_train, y_train)
+            
+            if use_early_stopping:
+                n_estimators = params.get('n_estimators', 100)
+                best_iter = n_estimators
+                best_val_loss = float('inf')
+                patience_counter = 0
+                
+                model.warm_start = True
+                
+                for i in range(1, n_estimators + 1):
+                    model.set_params(n_estimators=i)
+                    model.fit(X_train, y_train)
+                    
+                    val_pred = model.predict(X_val)
+                    residual = y_val - val_pred
+                    val_loss = np.mean(np.where(residual >= 0, 
+                                                 q * residual, 
+                                                 (1 - q) * (-residual)))
+                    
+                    if val_loss < best_val_loss:
+                        best_val_loss = val_loss
+                        best_iter = i
+                        patience_counter = 0
+                    else:
+                        patience_counter += 1
+                    
+                    if verbose > 0 and i % verbose == 0:
+                        print(f"  Iteration {i}, Val Pinball Loss: {val_loss:.4f}")
+                    
+                    if patience_counter >= early_stopping_rounds:
+                        print(f"  早停于迭代 {i}, 最佳迭代: {best_iter}")
+                        break
+                
+                model.set_params(n_estimators=best_iter, warm_start=False)
+                model.fit(X_train, y_train)
+                self.best_iterations_[q] = best_iter
+            else:
+                model.fit(X_train, y_train)
             
             self.models[q] = model
             print(f"  分位数 {q} 模型训练完成")

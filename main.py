@@ -155,7 +155,7 @@ def run_full_analysis():
     print("\n训练GBR分位数回归模型...")
     try:
         gbr_model = GBRQuantileRegressor(quantiles=QUANTILES)
-        gbr_model.fit(X_train, y_train)
+        gbr_model.fit(X_train, y_train, X_val, y_val, early_stopping_rounds=20, verbose=0)
         
         gbr_predictions = gbr_model.predict(X_test)
         gbr_metrics = gbr_model.evaluate(X_test, y_test)
@@ -176,6 +176,8 @@ def run_full_analysis():
         }
     except Exception as e:
         print(f"GBR模型训练失败: {e}")
+        import traceback
+        traceback.print_exc()
     
     print("\n训练神经网络分位数回归模型...")
     try:

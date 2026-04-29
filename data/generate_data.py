@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 sys.path.append(str(Path(__file__).parent.parent))
 from config.settings import DATA_GENERATION, DATA_DIR, FEATURES
+from utils.holiday_calculator import ChineseHolidayCalculator, calculate_working_day_features
 
 
 class ElectricityLoadDataGenerator:
@@ -72,61 +73,20 @@ class ElectricityLoadDataGenerator:
         return np.clip(base_radiation + noise, 0, 1200)
     
     def generate_calendar_features(self, time_index: pd.DatetimeIndex) -> pd.DataFrame:
-        """生成日历特征：小时、星期几、月份、是否周末"""
-        return pd.DataFrame({
+        """生成日历特征：小时、星期几、月份、是否周末（包含调休补班逻辑）"""
+        working_day_features = calculate_working_day_features(time_index)
+        
+        basic_features = pd.DataFrame({
             'hour': time_index.hour,
             'day_of_week': time_index.dayofweek,
             'month': time_index.month,
-            'is_weekend': (time_index.dayofweek >= 5).astype(int)
         }, index=time_index)
+        
+        return pd.concat([basic_features, working_day_features], axis=1)
     
     def generate_holiday_features(self, time_index: pd.DatetimeIndex) -> pd.DataFrame:
-        """生成节假日特征"""
-        holidays = self._get_chinese_holidays(time_index.year.unique())
-        is_holiday = np.array([1 if date.date() in holidays else 0 for date in time_index])
-        
-        return pd.DataFrame({
-            'is_holiday': is_holiday
-        }, index=time_index)
-    
-    def _get_chinese_holidays(self, years: list) -> set:
-        """生成中国节假日日期"""
-        holidays = set()
-        for year in years:
-            holidays.add(datetime(year, 1, 1).date())
-            holidays.add(datetime(year, 1, 2).date())
-            holidays.add(datetime(year, 1, 3).date())
-            
-            holidays.add(datetime(year, 10, 1).date())
-            holidays.add(datetime(year, 10, 2).date())
-            holidays.add(datetime(year, 10, 3).date())
-            holidays.add(datetime(year, 10, 4).date())
-            holidays.add(datetime(year, 10, 5).date())
-            holidays.add(datetime(year, 10, 6).date())
-            holidays.add(datetime(year, 10, 7).date())
-            
-            spring_festival_day = self._calculate_spring_festival(year)
-            for i in range(-1, 7):
-                holidays.add(spring_festival_day + timedelta(days=i))
-            
-            may_day = datetime(year, 5, 1).date()
-            for i in range(5):
-                holidays.add(may_day + timedelta(days=i))
-        
-        return holidays
-    
-    def _calculate_spring_festival(self, year: int) -> datetime.date:
-        """简化计算春节日期"""
-        if year == 2020:
-            return datetime(2020, 1, 25).date()
-        elif year == 2021:
-            return datetime(2021, 2, 12).date()
-        elif year == 2022:
-            return datetime(2022, 2, 1).date()
-        elif year == 2023:
-            return datetime(2023, 1, 22).date()
-        else:
-            return datetime(year, 2, 1).date()
+        """生成节假日特征（已集成到日历特征中，此方法保持兼容）"""
+        return pd.DataFrame(index=time_index)
     
     def generate_electricity_load(self, time_index: pd.DatetimeIndex, 
                                     meteorological: pd.DataFrame,
@@ -138,8 +98,17 @@ class ElectricityLoadDataGenerator:
         hour = calendar['hour'].values
         day_of_week = calendar['day_of_week'].values
         month = calendar['month'].values
-        is_weekend = calendar['is_weekend'].values
-        is_holiday = holidays['is_holiday'].values
+        
+        is_actual_workday = calendar.get('is_actual_workday', 
+                                           np.ones(n)).values.astype(bool)
+        is_actual_weekend_or_holiday = calendar.get('is_actual_weekend_or_holiday', 
+                                                       np.zeros(n)).values.astype(bool)
+        is_work_adjustment = calendar.get('is_work_adjustment', 
+                                            np.zeros(n)).values.astype(bool)
+        is_holiday = calendar.get('is_holiday', 
+                                    np.zeros(n)).values.astype(bool)
+        is_weekend = calendar.get('is_weekend', 
+                                   (day_of_week >= 5)).values.astype(bool)
         
         temperature = meteorological['temperature'].values
         humidity = meteorological['humidity'].values
@@ -150,11 +119,30 @@ class ElectricityLoadDataGenerator:
         
         daily_pattern = self._hourly_pattern(hour)
         
-        weekly_pattern = np.where(is_weekend, 0.85, 1.0)
-        weekly_pattern = np.where(day_of_week == 0, 0.92, weekly_pattern)
-        weekly_pattern = np.where(day_of_week == 4, 1.05, weekly_pattern)
+        weekly_pattern = np.ones(n)
         
-        holiday_effect = np.where(is_holiday, 0.75, 1.0)
+        for d in range(7):
+            day_mask = (day_of_week == d)
+            
+            actual_workday_mask = day_mask & is_actual_workday
+            non_workday_mask = day_mask & ~is_actual_workday
+            
+            if d < 5:
+                weekly_pattern = np.where(actual_workday_mask, 1.0, weekly_pattern)
+                weekly_pattern = np.where(non_workday_mask, 0.85, weekly_pattern)
+            else:
+                weekly_pattern = np.where(actual_workday_mask, 1.0, weekly_pattern)
+                weekly_pattern = np.where(non_workday_mask, 0.85, weekly_pattern)
+        
+        weekly_pattern = np.where(day_of_week == 0, 
+                                   np.where(is_actual_workday, 0.92, weekly_pattern), 
+                                   weekly_pattern)
+        weekly_pattern = np.where(day_of_week == 4, 
+                                   np.where(is_actual_workday, 1.05, weekly_pattern), 
+                                   weekly_pattern)
+        
+        holiday_effect = np.where(is_actual_weekend_or_holiday, 0.75, 1.0)
+        holiday_effect = np.where(is_work_adjustment, 1.0, holiday_effect)
         
         seasonal_pattern = 1.0 + 0.2 * np.sin(2 * np.pi * (month - 7) / 12)
         

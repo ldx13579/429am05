@@ -27,22 +27,66 @@ class DataPreprocessor:
     def split_time_series(self, df: pd.DataFrame, 
                           test_size: float = None,
                           validation_size: float = None) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-        """按时间序列分割数据"""
+        """
+        按时间序列分割数据，避免数据泄露
+        
+        分割策略:
+        - 训练集: 最早的 (1 - test_size - validation_size) 比例的数据
+        - 验证集: 紧随训练集之后的 validation_size 比例的数据
+        - 测试集: 最后的 test_size 比例的数据
+        
+        验证集起点严格基于训练集结束时间，确保没有未来数据泄露
+        """
         if test_size is None:
             test_size = EVALUATION['test_size']
         if validation_size is None:
             validation_size = EVALUATION['validation_size']
         
-        n = len(df)
-        test_end = n
-        test_start = int(n * (1 - test_size))
-        val_start = int(test_start * (1 - validation_size))
+        if test_size + validation_size >= 1.0:
+            raise ValueError("test_size + validation_size 必须小于 1.0")
         
-        train_df = df.iloc[:val_start].copy()
-        val_df = df.iloc[val_start:test_start].copy()
-        test_df = df.iloc[test_start:].copy()
+        if not isinstance(df.index, pd.DatetimeIndex):
+            if isinstance(df.index, pd.RangeIndex) or df.index.is_monotonic_increasing:
+                pass
+            else:
+                raise ValueError("DataFrame 必须具有 DatetimeIndex 或单调递增的索引以进行时间序列分割")
+        
+        n = len(df)
+        
+        train_ratio = 1.0 - test_size - validation_size
+        
+        train_end_idx = int(n * train_ratio)
+        val_end_idx = int(n * (train_ratio + validation_size))
+        
+        train_df = df.iloc[:train_end_idx].copy()
+        val_df = df.iloc[train_end_idx:val_end_idx].copy()
+        test_df = df.iloc[val_end_idx:].copy()
+        
+        if isinstance(df.index, pd.DatetimeIndex):
+            self._split_info = {
+                'train_start': str(train_df.index[0]),
+                'train_end': str(train_df.index[-1]),
+                'val_start': str(val_df.index[0]),
+                'val_end': str(val_df.index[-1]),
+                'test_start': str(test_df.index[0]),
+                'test_end': str(test_df.index[-1]),
+                'train_samples': len(train_df),
+                'val_samples': len(val_df),
+                'test_samples': len(test_df),
+            }
+            
+            if train_df.index[-1] >= val_df.index[0]:
+                raise ValueError("数据分割错误: 训练集结束时间 >= 验证集开始时间")
+            if val_df.index[-1] >= test_df.index[0]:
+                raise ValueError("数据分割错误: 验证集结束时间 >= 测试集开始时间")
         
         return train_df, val_df, test_df
+    
+    def get_split_info(self) -> Dict:
+        """获取数据分割信息"""
+        if hasattr(self, '_split_info'):
+            return self._split_info
+        return {}
     
     def separate_features_target(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series]:
         """分离特征和目标变量"""
@@ -96,11 +140,34 @@ class DataPreprocessor:
 class DynamicFeatureSelector:
     """动态特征选择器"""
     
-    def __init__(self, feature_groups: Dict = None):
+    DEFAULT_K_RATIO = 0.7
+    MIN_K = 5
+    MAX_K = 30
+    
+    def __init__(self, feature_groups: Dict = None, k_ratio: float = None):
         self.feature_groups = feature_groups or FEATURES
         self.selected_features = None
         self.feature_scores = None
+        self.k_ratio = k_ratio or self.DEFAULT_K_RATIO
         
+    def _calculate_dynamic_k(self, n_features: int, k: int = None) -> int:
+        """
+        按特征总数的比例动态确定k值
+        
+        规则:
+        - 如果k已指定，使用k值
+        - 否则使用 k_ratio * n_features
+        - 结果在 [MIN_K, MAX_K] 范围内，但不超过 n_features
+        """
+        if k is not None:
+            return min(k, n_features)
+        
+        k_calculated = int(n_features * self.k_ratio)
+        
+        k_final = max(self.MIN_K, min(k_calculated, self.MAX_K, n_features))
+        
+        return k_final
+    
     def get_all_features(self) -> List[str]:
         """获取所有特征"""
         all_features = []
@@ -117,9 +184,12 @@ class DynamicFeatureSelector:
     
     def select_by_mutual_info(self, X: pd.DataFrame, y: pd.Series,
                                k: int = None) -> List[str]:
-        """基于互信息选择特征"""
-        if k is None:
-            k = min(10, X.shape[1])
+        """
+        基于互信息选择特征
+        
+        k值按特征总数的比例动态确定
+        """
+        k = self._calculate_dynamic_k(X.shape[1], k)
         
         selector = SelectKBest(score_func=mutual_info_regression, k=k)
         selector.fit(X, y)
@@ -133,9 +203,12 @@ class DynamicFeatureSelector:
     def select_by_rfe(self, X: pd.DataFrame, y: pd.Series,
                        n_features: int = None,
                        estimator: Any = None) -> List[str]:
-        """基于递归特征消除选择特征"""
-        if n_features is None:
-            n_features = min(10, X.shape[1])
+        """
+        基于递归特征消除选择特征
+        
+        n_features按特征总数的比例动态确定
+        """
+        n_features = self._calculate_dynamic_k(X.shape[1], n_features)
         
         if estimator is None:
             estimator = RandomForestRegressor(n_estimators=50, random_state=42)
@@ -163,9 +236,12 @@ class DynamicFeatureSelector:
     def dynamic_selection(self, X: pd.DataFrame, y: pd.Series,
                           method: str = 'hybrid',
                           k: int = None) -> List[str]:
-        """动态特征选择：组合多种方法"""
-        if k is None:
-            k = min(10, X.shape[1])
+        """
+        动态特征选择：组合多种方法
+        
+        k值按特征总数的比例动态确定
+        """
+        k = self._calculate_dynamic_k(X.shape[1], k)
         
         if method == 'correlation':
             selected = self.select_by_correlation(X, y)
