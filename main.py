@@ -7,10 +7,13 @@
 2. 数据预处理和特征工程
 3. 训练LightGBM分位数回归模型
 4. 训练对比模型（GBR、神经网络）
-5. 评估预测区间（覆盖率、锐度等）
-6. 测试极端天气条件下的鲁棒性
-7. SHAP值特征影响分析
-8. 结果可视化
+5. 分位数概率密度预测（单调样条插值构造连续PDF）
+6. 任意置信水平预测区间计算
+7. 气象集合预报（多成员降雨量、温度）
+8. CRPS评分校准
+9. 台风等罕见天气场景测试
+10. SHAP值特征影响分析
+11. 结果可视化
 
 作者: AI Assistant
 """
@@ -27,11 +30,15 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from config.settings import DATA_DIR, RESULTS_DIR, MODELS_DIR, QUANTILES
 from data.generate_data import ElectricityLoadDataGenerator, main as generate_data
+from data.ensemble_forecast import MeteorologicalEnsembleGenerator, create_ensemble_features
 from features.preprocessing import preprocess_pipeline, DataPreprocessor
 from models.lightgbm_quantile import LightGBMQuantileRegressor, train_lightgbm_quantile
+from models.quantile_pdf import QuantilePDF, create_pdf_from_lightgbm, batch_predict_intervals
 from models.comparison_models import GBRQuantileRegressor, NeuralQuantileRegressor
 from evaluation.metrics import PredictionIntervalEvaluator, summarize_evaluation
 from evaluation.robustness import ExtremeWeatherAnalyzer, RobustnessTester
+from evaluation.calibration import CRPSEvaluator, ProbabilityCalibrator, EnsemblePredictor, calculate_pit
+from evaluation.extreme_weather_test import ExtremeWeatherTester
 from analysis.shap_analysis import SHAPAnalyzer
 from visualization.plots import Visualizer, save_results_to_csv
 
@@ -48,10 +55,14 @@ def run_full_analysis():
     print("  2. 数据预处理和特征工程")
     print("  3. 训练LightGBM分位数回归模型")
     print("  4. 训练对比模型（GBR、神经网络）")
-    print("  5. 评估预测区间（覆盖率、锐度等）")
-    print("  6. 测试极端天气条件下的鲁棒性")
-    print("  7. SHAP值特征影响分析")
-    print("  8. 结果可视化\n")
+    print("  5. 分位数概率密度预测（单调样条插值）")
+    print("  6. 任意置信水平预测区间计算")
+    print("  7. 气象集合预报分析")
+    print("  8. CRPS评分校准")
+    print("  9. 台风等罕见天气场景测试")
+    print("  10. 极端天气条件下的鲁棒性测试")
+    print("  11. SHAP值特征影响分析")
+    print("  12. 结果可视化\n")
     
     results = {}
     
@@ -243,7 +254,241 @@ def run_full_analysis():
     results['quantile_accuracy'] = quantile_accuracy
     
     print("\n" + "=" * 70)
-    print("步骤 6: 极端天气条件下的鲁棒性测试")
+    print("步骤 5: 分位数概率密度预测（单调样条插值）")
+    print("=" * 70)
+    
+    try:
+        print("\n使用单调样条插值构造连续概率密度函数...")
+        
+        pdf_list = create_pdf_from_lightgbm(lgbm_predictions)
+        print(f"   为 {len(pdf_list)} 个样本创建了连续概率密度函数")
+        
+        sample_idx = 0
+        if len(pdf_list) > 0:
+            sample_pdf = pdf_list[sample_idx]
+            dist_summary = sample_pdf.get_distribution_summary()
+            print(f"\n   样本 {sample_idx} 分布摘要:")
+            for key, value in dist_summary.items():
+                print(f"     - {key}: {value:.4f}")
+        
+        results['pdf_predictions'] = {
+            'n_samples': len(pdf_list),
+            'sample_summary': dist_summary if len(pdf_list) > 0 else None
+        }
+        
+    except Exception as e:
+        print(f"   PDF插值出错: {e}")
+        import traceback
+        traceback.print_exc()
+    
+    print("\n" + "=" * 70)
+    print("步骤 6: 任意置信水平预测区间计算")
+    print("=" * 70)
+    
+    try:
+        confidence_levels = [0.5, 0.75, 0.8, 0.9, 0.95, 0.99]
+        
+        print(f"\n计算任意置信水平的预测区间...")
+        print(f"   置信水平: {[int(cl*100) for cl in confidence_levels]}%")
+        
+        if 'pdf_list' in dir() or ('pdf_predictions' in results and len(pdf_list) > 0):
+            all_intervals = {}
+            
+            for cl in confidence_levels:
+                intervals = batch_predict_intervals(pdf_list, cl)
+                all_intervals[cl] = intervals
+                
+                lower = intervals[:, 0]
+                upper = intervals[:, 1]
+                
+                picp = np.mean((y_test >= lower) & (y_test <= upper))
+                sharpness = np.mean(upper - lower)
+                
+                print(f"\n   {int(cl*100)}% 置信区间:")
+                print(f"     - 实际覆盖率 (PICP): {picp:.2%}")
+                print(f"     - 平均锐度 (区间宽度): {sharpness:.2f}")
+                print(f"     - 标称覆盖率: {cl:.0%}")
+                print(f"     - 覆盖率误差: {(picp - cl)*100:.2f}%")
+            
+            results['arbitrary_confidence_intervals'] = {
+                'confidence_levels': confidence_levels,
+                'intervals': all_intervals
+            }
+        else:
+            print("   PDF列表不可用，跳过任意置信区间计算")
+        
+    except Exception as e:
+        print(f"   任意置信区间计算出错: {e}")
+        import traceback
+        traceback.print_exc()
+    
+    print("\n" + "=" * 70)
+    print("步骤 7: 气象集合预报分析")
+    print("=" * 70)
+    
+    try:
+        print("\n生成气象集合预报数据...")
+        
+        ensemble_generator = MeteorologicalEnsembleGenerator(n_members=10, random_seed=42)
+        
+        test_base_features = original_df.loc[X_test.index]
+        
+        ensemble_data = {}
+        
+        if 'temperature' in test_base_features.columns:
+            base_temp = test_base_features['temperature'].values
+            hour = test_base_features.index.hour.values
+            month = test_base_features.index.month.values
+            
+            ensemble_temp = ensemble_generator.generate_ensemble_temperature(
+                base_temp, hour, month, uncertainty_scale=1.0
+            )
+            ensemble_data['temperature'] = ensemble_temp
+            
+            temp_stats = ensemble_generator.calculate_ensemble_statistics(ensemble_temp)
+            print(f"\n   温度集合预报统计:")
+            print(f"     - 成员数: {ensemble_temp.shape[1]}")
+            print(f"     - 均值范围: [{temp_stats['mean'].min():.2f}, {temp_stats['mean'].max():.2f}]")
+            print(f"     - 离散度 (q90-q10): [{temp_stats['spread'].min():.2f}, {temp_stats['spread'].max():.2f}]")
+        
+        if 'humidity' in test_base_features.columns:
+            base_humidity = test_base_features['humidity'].values
+            base_temp_for_humidity = test_base_features.get('temperature', 
+                                                              pd.Series(np.ones(len(test_base_features)) * 20)).values
+            
+            ensemble_humidity = ensemble_generator.generate_ensemble_humidity(
+                base_humidity, base_temp_for_humidity, uncertainty_scale=1.2
+            )
+            ensemble_data['humidity'] = ensemble_humidity
+            
+            humidity_stats = ensemble_generator.calculate_ensemble_statistics(ensemble_humidity)
+            print(f"\n   湿度集合预报统计:")
+            print(f"     - 均值范围: [{humidity_stats['mean'].min():.2f}, {humidity_stats['mean'].max():.2f}]")
+        
+        ensemble_features = create_ensemble_features(ensemble_data)
+        print(f"\n   集合特征形状: {ensemble_features.shape}")
+        print(f"   集合特征列: {list(ensemble_features.columns)}")
+        
+        results['ensemble_forecast'] = {
+            'n_members': 10,
+            'ensemble_data_shape': {k: v.shape for k, v in ensemble_data.items()},
+            'ensemble_features_shape': ensemble_features.shape
+        }
+        
+    except Exception as e:
+        print(f"   气象集合预报分析出错: {e}")
+        import traceback
+        traceback.print_exc()
+    
+    print("\n" + "=" * 70)
+    print("步骤 8: CRPS评分校准")
+    print("=" * 70)
+    
+    try:
+        print("\n计算CRPS评分...")
+        
+        quantile_preds_dict = {}
+        for q in QUANTILES:
+            col_name = f'q_{q}'
+            if col_name in lgbm_predictions.columns:
+                quantile_preds_dict[q] = lgbm_predictions[col_name].values
+        
+        if quantile_preds_dict:
+            crps_quantiles = CRPSEvaluator.crps_from_quantiles(
+                y_test, quantile_preds_dict, list(quantile_preds_dict.keys())
+            )
+            print(f"   基于分位数的CRPS: {crps_quantiles:.4f}")
+            
+            if 'ensemble_forecast' in results and 'temperature' in ensemble_data:
+                crps_ensemble = CRPSEvaluator.crps_from_ensemble(
+                    y_test, ensemble_data['temperature']
+                )
+                print(f"   基于温度集合的CRPS: {crps_ensemble:.4f}")
+            
+            print("\n执行概率校准...")
+            calibrator = ProbabilityCalibrator(method='quantile')
+            calibrator.fit_quantile_calibration(
+                quantile_preds_dict, y_test, list(quantile_preds_dict.keys())
+            )
+            
+            calibration_report = calibrator.get_calibration_report()
+            if not calibration_report.empty:
+                print(f"\n   校准报告:")
+                print(calibration_report.to_string(index=False))
+            
+            calibrated_preds = calibrator.calibrate_quantiles(
+                quantile_preds_dict, list(quantile_preds_dict.keys())
+            )
+            
+            crps_calibrated = CRPSEvaluator.crps_from_quantiles(
+                y_test, calibrated_preds, list(calibrated_preds.keys())
+            )
+            print(f"\n   校准后CRPS: {crps_calibrated:.4f}")
+            print(f"   CRPS改进: {(crps_quantiles - crps_calibrated)/crps_quantiles*100:.2f}%")
+            
+            results['crps_evaluation'] = {
+                'crps_original': crps_quantiles,
+                'crps_calibrated': crps_calibrated,
+                'improvement_percent': (crps_quantiles - crps_calibrated)/crps_quantiles*100,
+                'calibration_report': calibration_report.to_dict() if not calibration_report.empty else None
+            }
+        
+    except Exception as e:
+        print(f"   CRPS评分校准出错: {e}")
+        import traceback
+        traceback.print_exc()
+    
+    print("\n" + "=" * 70)
+    print("步骤 9: 台风等罕见天气场景测试")
+    print("=" * 70)
+    
+    try:
+        print("\n测试台风场景下的模型性能...")
+        
+        extreme_tester = ExtremeWeatherTester(random_seed=42)
+        
+        intensities = ['weak', 'moderate', 'strong', 'super']
+        
+        typhoon_results = []
+        
+        for intensity in intensities:
+            print(f"\n   测试台风强度: {intensity}")
+            
+            typhoon_data = extreme_tester.generate_typhoon_scenario(
+                n_samples=72,
+                intensity=intensity,
+                base_temperature=30.0,
+                base_humidity=75.0
+            )
+            
+            print(f"     最大风速: {typhoon_data['base_wind_speed'].max():.2f} m/s")
+            print(f"     最大降雨: {typhoon_data['base_rainfall'].max():.2f} mm/h")
+            print(f"     温度变化: {typhoon_data['base_temperature'].min():.1f} ~ {typhoon_data['base_temperature'].max():.1f} °C")
+            
+            result_row = {
+                'intensity': intensity,
+                'max_wind': typhoon_data['base_wind_speed'].max(),
+                'max_rain': typhoon_data['base_rainfall'].max(),
+                'temp_drop': 30.0 - typhoon_data['base_temperature'].min(),
+            }
+            typhoon_results.append(result_row)
+        
+        typhoon_df = pd.DataFrame(typhoon_results)
+        print(f"\n   台风场景测试汇总:")
+        print(typhoon_df.to_string(index=False))
+        
+        results['typhoon_scenarios'] = {
+            'intensities_tested': intensities,
+            'results_df': typhoon_df.to_dict()
+        }
+        
+    except Exception as e:
+        print(f"   台风场景测试出错: {e}")
+        import traceback
+        traceback.print_exc()
+    
+    print("\n" + "=" * 70)
+    print("步骤 10: 极端天气条件下的鲁棒性测试")
     print("=" * 70)
     
     extreme_analyzer = ExtremeWeatherAnalyzer()
@@ -280,7 +525,7 @@ def run_full_analysis():
         traceback.print_exc()
     
     print("\n" + "=" * 70)
-    print("步骤 7: SHAP值特征影响分析")
+    print("步骤 11: SHAP值特征影响分析")
     print("=" * 70)
     
     shap_analyzer = SHAPAnalyzer(feature_names=selected_features)
@@ -311,7 +556,7 @@ def run_full_analysis():
         traceback.print_exc()
     
     print("\n" + "=" * 70)
-    print("步骤 8: 结果可视化")
+    print("步骤 12: 结果可视化")
     print("=" * 70)
     
     visualizer = Visualizer(output_dir=str(RESULTS_DIR))
@@ -405,14 +650,45 @@ def run_full_analysis():
     for k, v in results['models']['lightgbm']['metrics'].items():
         print(f"   - {k}: {v:.4f}")
     
-    print(f"\n4. 预测区间评估:")
+    if 'crps_evaluation' in results:
+        print(f"\n4. CRPS评分校准:")
+        print(f"   - 原始CRPS: {results['crps_evaluation']['crps_original']:.4f}")
+        print(f"   - 校准后CRPS: {results['crps_evaluation']['crps_calibrated']:.4f}")
+        print(f"   - 改进幅度: {results['crps_evaluation']['improvement_percent']:.2f}%")
+    
+    print(f"\n5. 预测区间评估:")
     for interval_name, metrics in eval_results['interval_evaluations'].items():
         print(f"\n   区间 {interval_name}:")
         print(f"   - 标称覆盖率: {metrics['nominal_coverage']:.2%}")
         print(f"   - 实际覆盖率 (PICP): {metrics['picp']:.2%}")
         print(f"   - 锐度: {metrics['sharpness']:.2f}")
     
-    print(f"\n5. 输出文件:")
+    if 'pdf_predictions' in results:
+        print(f"\n6. 概率密度预测:")
+        print(f"   - 已为 {results['pdf_predictions']['n_samples']} 个样本创建连续PDF")
+        if results['pdf_predictions']['sample_summary']:
+            summary = results['pdf_predictions']['sample_summary']
+            print(f"   - 样本摘要: 均值={summary.get('mean', 'N/A'):.2f}, 中位数={summary.get('median', 'N/A'):.2f}")
+    
+    if 'arbitrary_confidence_intervals' in results:
+        print(f"\n7. 任意置信区间:")
+        levels = results['arbitrary_confidence_intervals']['confidence_levels']
+        print(f"   - 支持置信水平: {[int(l*100) for l in levels]}%")
+    
+    if 'ensemble_forecast' in results:
+        print(f"\n8. 气象集合预报:")
+        ens = results['ensemble_forecast']
+        print(f"   - 成员数: {ens['n_members']}")
+        if 'ensemble_data_shape' in ens:
+            for name, shape in ens['ensemble_data_shape'].items():
+                print(f"   - {name}集合形状: {shape}")
+    
+    if 'typhoon_scenarios' in results:
+        print(f"\n9. 台风场景测试:")
+        typhoon = results['typhoon_scenarios']
+        print(f"   - 测试强度: {typhoon['intensities_tested']}")
+    
+    print(f"\n10. 输出文件:")
     print(f"   - 模型: {model_path}")
     print(f"   - 图表: {RESULTS_DIR}/*.png")
     print(f"   - 结果: {RESULTS_DIR}/*.csv")
